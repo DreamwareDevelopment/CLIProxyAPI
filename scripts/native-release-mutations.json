@@ -421,6 +421,19 @@
       "tests": [
         "scripts.test_native_release.NativeReleaseTest.test_live_release_tag_binding"
       ]
+    },
+    {
+      "id": "artifact_endpoint_accepts_json",
+      "edits": [
+        {
+          "path": "scripts/native_release.py",
+          "before": "accept=\"application/vnd.github+json\"",
+          "after": "accept=\"application/octet-stream\""
+        }
+      ],
+      "tests": [
+        "scripts.test_native_release.NativeReleaseTest.test_artifact_endpoint_accepts_json"
+      ]
     }
   ]
 }
