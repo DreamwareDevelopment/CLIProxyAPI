@@ -309,7 +309,10 @@ class NativeReleaseTest(unittest.TestCase):
         records = [self.tag_ref(first, "tag"), {"sha": first, "object": self.tag_ref(second, "tag")["object"]},
                    {"sha": second, "object": self.tag_ref()["object"]}]
         with patch.object(native, "api", side_effect=records) as api:
-            native.verify_tag("v2.1.0", "a" * 40)
+            try:
+                native.verify_tag("v2.1.0", "a" * 40)
+            except native.Refused as error:
+                self.fail(f"nested annotated tag resolves to the producer: {error}")
         self.assertEqual([call.args[0] for call in api.call_args_list],
                          [f"repos/{native.REPO}/git/ref/tags/v2.1.0", f"repos/{native.REPO}/git/tags/{first}",
                           f"repos/{native.REPO}/git/tags/{second}"])
@@ -370,7 +373,10 @@ class NativeReleaseTest(unittest.TestCase):
     def test_download_count_changes_do_not_invalidate_custody(self):
         with tempfile.TemporaryDirectory() as scratch, self.finalization(scratch) as state:
             state.on_upload = lambda: self.draft["assets"][0].update(download_count=1)
-            native.finalize(state.args)
+            try:
+                native.finalize(state.args)
+            except native.Refused as error:
+                self.fail(f"download count can change while custody is intact: {error}")
             self.assertEqual(state.trace[-1], "publish")
 
     def test_finalize_refuses_alias_for_same_draft_lock(self):
