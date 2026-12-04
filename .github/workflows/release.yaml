@@ -23,6 +23,12 @@ jobs:
       draft_id: ${{ steps.native_meta.outputs.draft_id }}
     runs-on: ubuntu-latest
     steps:
+      - name: Refuse producer reruns
+        if: github.run_attempt != '1'
+        shell: bash
+        run: |
+          echo '::error::Release producer reruns are unsupported. Start with a fresh release tag push.'
+          exit 1
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
@@ -117,6 +123,12 @@ jobs:
     env:
       MODELS_REPOSITORY_REF: ${{ needs.prepare-release.outputs.models_commit }}
     steps:
+      - name: Refuse producer reruns
+        if: github.run_attempt != '1'
+        shell: bash
+        run: |
+          echo '::error::Release producer reruns are unsupported. Start with a fresh release tag push.'
+          exit 1
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
@@ -194,7 +206,7 @@ jobs:
             printf '%s\n' "${assets[@]}" >&2
             exit 1
           fi
-          gh release upload "$HANDOFF_TAG" "${assets[@]}" --clobber
+          gh release upload "$HANDOFF_TAG" "${assets[@]}"
 
   build-linux-glibc:
     name: build linux-${{ matrix.goarch }} glibc
@@ -217,6 +229,12 @@ jobs:
     env:
       MODELS_REPOSITORY_REF: ${{ needs.prepare-release.outputs.models_commit }}
     steps:
+      - name: Refuse producer reruns
+        if: github.run_attempt != '1'
+        shell: bash
+        run: |
+          echo '::error::Release producer reruns are unsupported. Start with a fresh release tag push.'
+          exit 1
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
@@ -303,7 +321,7 @@ jobs:
             printf '%s\n' "${assets[@]}" >&2
             exit 1
           fi
-          gh release upload "$HANDOFF_TAG" "${assets[@]}" --clobber
+          gh release upload "$HANDOFF_TAG" "${assets[@]}"
 
   build-linux-no-plugin:
     name: build linux-${{ matrix.goarch }} no-plugin
@@ -322,6 +340,12 @@ jobs:
     env:
       MODELS_REPOSITORY_REF: ${{ needs.prepare-release.outputs.models_commit }}
     steps:
+      - name: Refuse producer reruns
+        if: github.run_attempt != '1'
+        shell: bash
+        run: |
+          echo '::error::Release producer reruns are unsupported. Start with a fresh release tag push.'
+          exit 1
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
@@ -395,7 +419,7 @@ jobs:
             printf '%s\n' "${assets[@]}" >&2
             exit 1
           fi
-          gh release upload "$HANDOFF_TAG" "${assets[@]}" --clobber
+          gh release upload "$HANDOFF_TAG" "${assets[@]}"
 
   build-freebsd:
     name: build ${{ matrix.target }}
@@ -422,6 +446,12 @@ jobs:
             asset_suffix: _no-plugin
             cgo_enabled: false
     steps:
+      - name: Refuse producer reruns
+        if: github.run_attempt != '1'
+        shell: bash
+        run: |
+          echo '::error::Release producer reruns are unsupported. Start with a fresh release tag push.'
+          exit 1
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
@@ -568,4 +598,4 @@ jobs:
             printf '%s\n' "${assets[@]}" >&2
             exit 1
           fi
-          gh release upload "$HANDOFF_TAG" "${assets[@]}" --clobber
+          gh release upload "$HANDOFF_TAG" "${assets[@]}"

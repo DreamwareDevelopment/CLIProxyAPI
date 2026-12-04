@@ -1,12 +1,17 @@
 """Controlled-fork native CGO release custody refusal controls."""
+import argparse
+from contextlib import contextmanager, redirect_stderr
 import copy
+import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import zipfile
 from scripts import native_release as native
 
 
@@ -173,8 +178,11 @@ class NativeReleaseTest(unittest.TestCase):
         self.assertEqual(native.archive_name("2.1.0", "amd64"), "CLIProxyAPI_2.1.0_darwin_amd64.tar.gz")
         self.assertEqual(native.archive_name("2.1.0", "arm64"), "CLIProxyAPI_2.1.0_darwin_aarch64.tar.gz")
 
-    def verification(self, scratch, *, original_wrong=False, native_author_wrong=False, raced=False, tag_moved=False):
-        import hashlib
+    def tag_ref(self, sha="a" * 40, kind="commit"):
+        return {"ref": "refs/tags/v2.1.0", "object": {"type": kind, "sha": sha}}
+
+    @contextmanager
+    def finalization(self, scratch, *, original_wrong=False, native_author_wrong=False):
         def hashed(data):
             return "sha256:" + hashlib.sha256(data).hexdigest()
         contents, assets = {}, []
@@ -205,53 +213,177 @@ class NativeReleaseTest(unittest.TestCase):
                 archive["uploader"] = {"id":41898282}
             assets.extend((archive,log,proof))
         self.draft["assets"] = assets
-        after = copy.deepcopy(self.draft)
-        if raced:
-            after["assets"][0]["id"] += 1
+        checksums = "".join(f"{hashed(data)[7:]}  {name}\n" for name, data in sorted(contents.items())
+                            if name.startswith("CLIProxyAPI_")).encode()
+        state = SimpleNamespace(tag=self.tag_ref(), downloads=[], trace=[], on_upload=None, fail_publish=False)
+        state.checksum = dict(self.asset, id=400, name="checksums.txt", size=len(checksums), digest=hashed(checksums))
+        state.args = SimpleNamespace(run=100, attempt=2, draft=7, output=Path(scratch) / "qualified")
+        draft_url = f"repos/{native.REPO}/releases/7"
+        tag_url = f"repos/{native.REPO}/git/ref/tags/v2.1.0"
+
+        def api(path):
+            if path == draft_url:
+                state.trace.append("draft")
+                return copy.deepcopy(self.draft)
+            self.assertEqual(path, tag_url)
+            state.trace.append("tag")
+            return copy.deepcopy(state.tag)
+
         def download_asset(asset, destination):
+            state.downloads.append(asset["name"])
             destination.write_bytes(contents[asset["name"]])
+
         def download_artifact(artifact, directory):
+            state.downloads.append(artifact["name"])
             name = "CLIProxyAPI_2.1.0_" + targets[artifact["name"]]
             path = directory / name
             path.write_bytes(contents[name])
             return path
-        args = SimpleNamespace(run=100,attempt=2,draft=7,output=Path(scratch)/"qualified",compare=None)
-        tag = {"sha": ("f" if tag_moved else "a") * 40}
-        with patch.object(native,"producer",return_value=self.binding), patch.object(native,"clean_source",return_value="a"*40), patch.object(native,"api",side_effect=[self.draft,tag,after,tag]), patch.object(native,"download_asset",side_effect=download_asset), patch.object(native,"download_artifact",side_effect=download_artifact), patch.object(native,"github_outputs"):
-            native.verify(args)
-        return args
+
+        def run(argv):
+            if argv[:3] == ["gh", "release", "upload"]:
+                state.trace.append("upload")
+                self.assertEqual(argv[3:], ["native-handoff-100-2", str(state.args.output / "checksums.txt"), "--repo", native.REPO])
+                self.assertEqual(Path(argv[4]).read_bytes(), checksums)
+                self.assertFalse(any(asset["name"] == "checksums.txt" for asset in self.draft["assets"]))
+                self.draft["assets"].append(copy.deepcopy(state.checksum))
+                if state.on_upload:
+                    state.on_upload()
+                return
+            self.assertEqual(argv, ["gh", "api", "--method", "PATCH", draft_url, "-F", "draft=false",
+                                    "-f", "tag_name=v2.1.0", "-f", "name=v2.1.0"])
+            state.trace.append("publish")
+            if state.fail_publish:
+                raise subprocess.CalledProcessError(1, argv)
+
+        with (patch.object(native, "producer", return_value=self.binding),
+              patch.object(native, "clean_source", return_value="a" * 40),
+              patch.object(native, "api", side_effect=api), patch.object(native, "run", side_effect=run),
+              patch.object(native, "download_asset", side_effect=download_asset),
+              patch.object(native, "download_artifact", side_effect=download_artifact)):
+            yield state
 
     def test_original_archive_bytes(self):
-        with tempfile.TemporaryDirectory() as scratch:
+        with tempfile.TemporaryDirectory() as scratch, self.finalization(scratch, original_wrong=True) as state:
             with self.assertRaisesRegex(native.Refused, "original producer artifact"):
-                self.verification(scratch,original_wrong=True)
+                native.finalize(state.args)
 
     def test_native_archive_author(self):
-        with tempfile.TemporaryDirectory() as scratch:
+        with tempfile.TemporaryDirectory() as scratch, self.finalization(scratch, native_author_wrong=True) as state:
             with self.assertRaisesRegex(native.Refused, "founder custody"):
-                self.verification(scratch,native_author_wrong=True)
+                native.finalize(state.args)
 
     def test_final_custody_race(self):
-        with tempfile.TemporaryDirectory() as scratch:
+        with tempfile.TemporaryDirectory() as scratch, self.finalization(scratch) as state:
+            state.on_upload = lambda: self.draft["assets"][0].update(id=987)
             with self.assertRaisesRegex(native.Refused, "custody or producer raced"):
-                self.verification(scratch,raced=True)
+                native.finalize(state.args)
+            self.assertNotIn("publish", state.trace)
 
     def test_complete_checksum_inventory(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            args = self.verification(scratch)
-            lines = (args.output/"checksums.txt").read_text().splitlines()
+        with tempfile.TemporaryDirectory() as scratch, self.finalization(scratch) as state:
+            native.finalize(state.args)
+            lines = (state.args.output / "checksums.txt").read_text().splitlines()
             self.assertEqual(len(lines),10)
             self.assertEqual(len({line.split()[1] for line in lines}),10)
+            self.assertEqual(len(state.downloads), 14)
+            self.assertEqual(len(set(state.downloads)), 14)
+            self.assertEqual(state.trace[-4:], ["upload", "draft", "tag", "publish"])
 
     def test_live_release_tag_binding(self):
-        with tempfile.TemporaryDirectory() as scratch:
+        with tempfile.TemporaryDirectory() as scratch, self.finalization(scratch) as state:
+            state.tag = self.tag_ref("f" * 40)
             with self.assertRaisesRegex(native.Refused, "release tag source changed"):
-                self.verification(scratch,tag_moved=True)
+                native.finalize(state.args)
+            self.assertEqual(state.downloads, [])
+
+    def test_same_named_branch_is_not_a_release_tag(self):
+        branch = dict(self.tag_ref(), ref="refs/heads/v2.1.0")
+        with patch.object(native, "api", return_value=branch) as api:
+            with self.assertRaisesRegex(native.Refused, "wrong release tag ref"):
+                native.verify_tag("v2.1.0", "a" * 40)
+        api.assert_called_once_with(f"repos/{native.REPO}/git/ref/tags/v2.1.0")
+
+    def test_nested_annotated_release_tag(self):
+        first, second = "b" * 40, "c" * 40
+        records = [self.tag_ref(first, "tag"), {"sha": first, "object": self.tag_ref(second, "tag")["object"]},
+                   {"sha": second, "object": self.tag_ref()["object"]}]
+        with patch.object(native, "api", side_effect=records) as api:
+            native.verify_tag("v2.1.0", "a" * 40)
+        self.assertEqual([call.args[0] for call in api.call_args_list],
+                         [f"repos/{native.REPO}/git/ref/tags/v2.1.0", f"repos/{native.REPO}/git/tags/{first}",
+                          f"repos/{native.REPO}/git/tags/{second}"])
+
+    def test_tag_move_during_checksum_upload_blocks_patch(self):
+        with tempfile.TemporaryDirectory() as scratch, self.finalization(scratch) as state:
+            state.on_upload = lambda: setattr(state, "tag", self.tag_ref("f" * 40))
+            with self.assertRaisesRegex(native.Refused, "release tag source changed"):
+                native.finalize(state.args)
+            self.assertEqual(state.trace[-3:], ["upload", "draft", "tag"])
+
+    def test_retry_reuses_verified_checksum_after_failed_patch(self):
+        with tempfile.TemporaryDirectory() as scratch, self.finalization(scratch) as state:
+            state.fail_publish = True
+            with self.assertRaises(subprocess.CalledProcessError):
+                native.finalize(state.args)
+            state.fail_publish = False
+            state.args.output = Path(scratch) / "retry"
+            native.finalize(state.args)
+            self.assertEqual(state.trace.count("upload"), 1)
+            self.assertEqual(state.trace.count("publish"), 2)
+
+    def test_mismatched_checksum_is_not_reused(self):
+        for field, bad in (("size", 1), ("digest", "sha256:" + "0" * 64)):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as scratch, self.finalization(scratch) as state:
+                self.draft["assets"].append(dict(state.checksum, **{field: bad}))
+                with self.assertRaisesRegex(native.Refused, "differs from verified archive checksums"):
+                    native.finalize(state.args)
+                self.assertNotIn("upload", state.trace)
+                self.assertNotIn("publish", state.trace)
+
+    def test_unapproved_or_duplicate_final_asset_blocks_patch(self):
+        for duplicate in (False, True):
+            with self.subTest(duplicate=duplicate), tempfile.TemporaryDirectory() as scratch, self.finalization(scratch) as state:
+                extra = copy.deepcopy(self.draft["assets"][0])
+                if not duplicate:
+                    extra.update(id=987, name="unapproved.zip")
+                state.on_upload = lambda: self.draft["assets"].append(extra)
+                with self.assertRaisesRegex(native.Refused, "draft asset inventory|draft assets"):
+                    native.finalize(state.args)
+                self.assertNotIn("publish", state.trace)
+
+    def test_missing_uploaded_checksum_blocks_patch(self):
+        with tempfile.TemporaryDirectory() as scratch, self.finalization(scratch) as state:
+            state.on_upload = self.draft["assets"].pop
+            with self.assertRaisesRegex(native.Refused, "checksum custody changed before publication"):
+                native.finalize(state.args)
+            self.assertNotIn("publish", state.trace)
+
+    def test_retained_bytes_checked_after_upload(self):
+        with tempfile.TemporaryDirectory() as scratch, self.finalization(scratch) as state:
+            path = state.args.output / "CLIProxyAPI_2.1.0_darwin_amd64.tar.gz"
+            state.on_upload = lambda: path.write_bytes(b"NATIVE amd64")
+            with self.assertRaisesRegex(native.Refused, "retained evidence changed"):
+                native.finalize(state.args)
+            self.assertNotIn("publish", state.trace)
+
+    def test_download_count_changes_do_not_invalidate_custody(self):
+        with tempfile.TemporaryDirectory() as scratch, self.finalization(scratch) as state:
+            state.on_upload = lambda: self.draft["assets"][0].update(download_count=1)
+            native.finalize(state.args)
+            self.assertEqual(state.trace[-1], "publish")
+
+    def test_finalize_refuses_alias_for_same_draft_lock(self):
+        argv = ["native_release.py", "finalize", "--run", "100", "--attempt", "2", "--draft", "007", "--output", "unused"]
+        with (patch.object(native.sys, "argv", argv), patch.object(native, "finalize") as finalize,
+              redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as rejected):
+            native.main()
+        self.assertEqual(rejected.exception.code, 2)
+        self.assertIn("draft ID must be a positive integer without leading zeros", errors.getvalue())
+        finalize.assert_not_called()
 
 
     def test_artifact_endpoint_accepts_json(self):
-        import hashlib
-        import zipfile
         with tempfile.TemporaryDirectory() as scratch:
             directory = Path(scratch)
             def download(_remote, destination, _limit, *, accept):

@@ -33,30 +33,10 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Verify both native receipts and exact original archives
-        id: proof
+      - name: Verify custody and publish the complete draft
         env:
           GH_TOKEN: ${{ github.token }}
           PRODUCER_RUN: ${{ inputs.producer_run }}
           PRODUCER_ATTEMPT: ${{ inputs.producer_attempt }}
           DRAFT_ID: ${{ inputs.draft_id }}
-        run: python3 scripts/native_release.py verify --run "$PRODUCER_RUN" --attempt "$PRODUCER_ATTEMPT" --draft "$DRAFT_ID" --output dist
-      - name: Recheck custody immediately before publication
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PRODUCER_RUN: ${{ inputs.producer_run }}
-          PRODUCER_ATTEMPT: ${{ inputs.producer_attempt }}
-          DRAFT_ID: ${{ inputs.draft_id }}
-        run: |
-          python3 scripts/native_release.py verify --run "$PRODUCER_RUN" --attempt "$PRODUCER_ATTEMPT" --draft "$DRAFT_ID" --output "$RUNNER_TEMP/native-recheck" --compare dist
-          (cd dist && sha256sum -c checksums.txt)
-      - name: Publish the complete qualified draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HANDOFF_TAG: ${{ steps.proof.outputs.handoff_tag }}
-          TAG: ${{ steps.proof.outputs.tag }}
-          DRAFT_ID: ${{ steps.proof.outputs.draft_id }}
-        run: |
-          set -euo pipefail
-          gh release upload "$HANDOFF_TAG" dist/checksums.txt --repo DreamwareDevelopment/CLIProxyAPI
-          gh api --method PATCH "repos/DreamwareDevelopment/CLIProxyAPI/releases/$DRAFT_ID" -F draft=false -f tag_name="$TAG" -f name="$TAG"
+        run: python3 scripts/native_release.py finalize --run "$PRODUCER_RUN" --attempt "$PRODUCER_ATTEMPT" --draft "$DRAFT_ID" --output "$RUNNER_TEMP/native-release"

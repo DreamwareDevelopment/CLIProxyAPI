@@ -174,8 +174,20 @@ def validate_draft(draft, binding):
     return record
 
 
-def verify_tag(binding, record):
-    require(api(f"repos/{REPO}/commits/{record['tag']}")["sha"] == binding["source_sha"], "release tag source changed")
+def verify_tag(tag, source):
+    git = f"repos/{REPO}/git"
+    ref = api(f"{git}/ref/tags/{tag}")
+    require(ref["ref"] == f"refs/tags/{tag}", "wrong release tag ref")
+    target = ref["object"]
+    seen = set()
+    while target["type"] == "tag":
+        sha = target["sha"]
+        require(re.fullmatch(r"[0-9a-f]{40}", sha) and sha not in seen, "invalid or cyclic annotated release tag")
+        seen.add(sha)
+        annotation = api(f"{git}/tags/{sha}")
+        require(annotation["sha"] == sha, "wrong annotated tag object")
+        target = annotation["object"]
+    require(target["type"] == "commit" and target["sha"] == source, "release tag source changed")
 
 
 def native_runtime(go_binary):
@@ -259,7 +271,7 @@ def prepare(args):
     workflow_blob = output(["git", "rev-parse", source + ":" + WORKFLOW])
     seed = {"repo": REPO, "run_id": args.run, "attempt": args.attempt, "source_sha": source, "workflow_blob": workflow_blob}
     tag = tag_for(dict(seed, head_branch=meta["head_branch"]))
-    require(api(f"repos/{REPO}/commits/{tag}")["sha"] == source, "release tag source changed")
+    verify_tag(tag, source)
     models_commit = api("repos/router-for-me/models/commits/main")["sha"]
     require(re.fullmatch(r"[0-9a-f]{40}", models_commit), "invalid model catalog commit")
     record = {"schema_version": 1, "seed": seed, "tag": tag, "models_commit": models_commit}
@@ -319,12 +331,32 @@ def native(args):
     print("Authenticated native " + args.arch + " handoff uploaded; both architectures still gate publication.")
 
 
-def verify(args):
+def asset_binding(asset):
+    # GitHub can update download_count without changing the asset's identity or bytes.
+    return (asset["id"], asset["state"], asset["size"], asset.get("digest"), asset.get("uploader", {}).get("id"))
+
+
+def validate_inventory(draft, verified, checksums):
+    assets = {asset["name"]: asset_binding(asset) for asset in draft["assets"]}
+    require(len(assets) == len(draft["assets"]), "ambiguous draft asset inventory")
+    checksum = assets.pop("checksums.txt", None)
+    require(assets == verified, "native custody or producer raced: unexpected or changed draft assets")
+    if checksum is not None:
+        asset = one_asset(draft, "checksums.txt")
+        require(asset["size"] == len(checksums) and asset.get("digest") == "sha256:" + hashlib.sha256(checksums).hexdigest(),
+                "draft checksums.txt differs from verified archive checksums")
+    return checksum
+
+
+def finalize(args):
     binding = producer(args.run, args.attempt)
     require(clean_source() == binding["source_sha"], "continuation source must equal current producer/default source")
-    draft = api(f"repos/{REPO}/releases/{args.draft}")
+    draft_url = f"repos/{REPO}/releases/{args.draft}"
+    draft = api(draft_url)
+    require(draft["id"] == args.draft, "wrong draft ID")
     record = validate_draft(draft, binding)
-    verify_tag(binding, record)
+    tag = record["tag"]
+    verify_tag(tag, binding["source_sha"])
     args.output.mkdir(parents=True, exist_ok=False)
     saved_assets = []
     for artifact in binding["artifacts"]:
@@ -342,39 +374,60 @@ def verify(args):
         validate_receipt(receipt, binding, args.draft, arch, record, archive_asset, log_asset, digest(args.output / log_asset["name"]))
         saved_assets.extend((archive_asset, log_asset, receipt_asset))
     archives = sorted(path for path in args.output.iterdir() if path.name.startswith("CLIProxyAPI_") and path.suffix in (".gz", ".zip"))
-    version = record["tag"].removeprefix("v")
+    version = tag.removeprefix("v")
     expected = {f"CLIProxyAPI_{version}_{target}.{extension}" for target, extension in (
         ("windows_amd64", "zip"), ("windows_aarch64", "zip"), ("linux_amd64", "tar.gz"), ("linux_aarch64", "tar.gz"),
         ("linux_amd64_no-plugin", "tar.gz"), ("linux_aarch64_no-plugin", "tar.gz"), ("freebsd_amd64", "tar.gz"),
         ("freebsd_aarch64_no-plugin", "tar.gz"), ("darwin_amd64", "tar.gz"), ("darwin_aarch64", "tar.gz"))}
     require({path.name for path in archives} == expected, "incomplete release architecture inventory")
-    if args.compare:
-        require(all((args.compare / path.name).is_file() and digest(args.compare / path.name) == digest(path) for path in archives), "assembled archives differ from qualified bytes")
-    final = api(f"repos/{REPO}/releases/{args.draft}")
-    require(validate_draft(final, binding) == record and producer(args.run, args.attempt) == binding and
-            all(one_asset(final, asset["name"]) == asset for asset in saved_assets), "native custody or producer raced")
-    verify_tag(binding, record)
-    (args.output / "checksums.txt").write_text("".join(f"{digest(path)}  {path.name}\n" for path in archives))
-    github_outputs({"tag": record["tag"], "handoff_tag": draft["tag_name"], "draft_id": args.draft})
+    checksums = "".join(f"{digest(path)}  {path.name}\n" for path in archives).encode("utf-8")
+    checksum_path = args.output / "checksums.txt"
+    checksum_path.write_bytes(checksums)
+    verified = {asset["name"]: asset_binding(asset) for asset in saved_assets}
+    existing = validate_inventory(draft, verified, checksums)
+    current = api(draft_url)
+    require(current["id"] == args.draft and validate_draft(current, binding) == record, "draft changed before checksum upload")
+    require(validate_inventory(current, verified, checksums) == existing, "checksum custody changed before upload")
+    if existing is None:
+        run(["gh", "release", "upload", draft["tag_name"], str(checksum_path), "--repo", REPO])
+
+    for asset in saved_assets:
+        path = args.output / asset["name"]
+        require(path.stat().st_size == asset["size"] and "sha256:" + digest(path) == asset.get("digest"),
+                "retained evidence changed: " + path.name)
+    require(checksum_path.read_bytes() == checksums, "retained checksums changed")
+    require(clean_source() == binding["source_sha"] and producer(args.run, args.attempt) == binding,
+            "native custody or producer raced")
+    final = api(draft_url)
+    require(final["id"] == args.draft and validate_draft(final, binding) == record, "draft changed before publication")
+    checksum = validate_inventory(final, verified, checksums)
+    require(checksum is not None and (existing is None or checksum == existing), "checksum custody changed before publication")
+    verify_tag(tag, binding["source_sha"])
+    run(["gh", "api", "--method", "PATCH", draft_url, "-F", "draft=false", "-f", "tag_name=" + tag, "-f", "name=" + tag])
+
+
+def parse_draft_id(value):
+    # The workflow locks on the input string before this command runs.
+    if not re.fullmatch(r"[1-9][0-9]*", value):
+        raise argparse.ArgumentTypeError("draft ID must be a positive integer without leading zeros")
+    return int(value)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("prepare", "native", "verify"):
+    for name in ("prepare", "native", "finalize"):
         command = commands.add_parser(name)
         command.add_argument("--run", type=int, required=True)
         command.add_argument("--attempt", type=int, required=True)
         if name == "prepare":
             command.add_argument("--notes", type=Path, required=True)
         else:
-            command.add_argument("--draft", type=int, required=True)
+            command.add_argument("--draft", type=parse_draft_id, required=True)
             command.add_argument("--output", type=Path, required=True)
         if name == "native":
             command.add_argument("--arch", choices=("amd64", "arm64"), required=True)
             command.add_argument("--go", default="go", help="absolute existing Go 1.26.4 binary; no automatic download/install")
-        if name == "verify":
-            command.add_argument("--compare", type=Path)
     local = commands.add_parser("build-local")
     local.add_argument("--arch", choices=("amd64", "arm64"), required=True)
     local.add_argument("--go", required=True)
@@ -391,7 +444,7 @@ def main():
         require(clean_source() == source and native_runtime(args.go) == runtime, "source/runtime changed")
         print(json.dumps({"source": source, "runtime": runtime, "archive": archive.name, "sha256": digest(archive), "model_inputs": inputs, "build_date": date, "status": "success"}))
     else:
-        {"prepare": prepare, "native": native, "verify": verify}[args.command](args)
+        {"prepare": prepare, "native": native, "finalize": finalize}[args.command](args)
 
 
 if __name__ == "__main__":
@@ -400,4 +453,3 @@ if __name__ == "__main__":
     except (Refused, subprocess.CalledProcessError, OSError, ValueError, KeyError, tarfile.TarError, zipfile.BadZipFile) as error:
         print("Native release refused: " + str(error), file=sys.stderr)
         sys.exit(1)
-

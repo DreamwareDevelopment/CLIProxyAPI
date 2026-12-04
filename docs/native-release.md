@@ -12,6 +12,9 @@ published release. The producer resolves the model catalog to one immutable
 commit and uses it for every build. Existing non-Darwin jobs upload the same
 named assets to that draft and to Actions artifacts. Provisional checksum
 publication is replaced by one complete native-gated checksum set.
+The producer accepts the first attempt only. If the producer fails, use a fresh
+release tag push under the normal release procedure. Preserve the failed draft
+and artifacts for diagnosis.
 
 On the exact clean committed source, still current `main`, an authenticated
 founder performs each architecture's native handoff under the shared queue:
@@ -52,15 +55,21 @@ This is an explicit publication operation. The Linux continuation independently
 reads current source/workflow/producer state, exact original Actions artifact
 IDs and bytes, native asset IDs/digests and authenticated receipts. It preserves
 all ten expected archive names, checks native/generated-input custody and
-computes the complete `checksums.txt`. It repeats those checks immediately
-before publishing the same draft under the original existing release tag.
+computes the complete `checksums.txt` in runner temporary storage. On a retry,
+it reuses the draft checksum asset only if GitHub reports the verified size and
+SHA-256. After that upload or reuse, it verifies the retained local files and
+rechecks the producer and complete draft asset inventory. Its final GitHub read
+resolves the exact original tag to the producer commit before it publishes the
+same draft.
 
 Missing/failed/expired/ambiguous producer evidence, changed source/tag/attempt,
 wrong native uploader, altered bytes, missing architectures or unavailable
 native execution refuses publication. Linux/Windows/FreeBSD builds can still
 complete while native custody is pending. Preserve old attempts; recovery never
 silently re-enables a hosted Mac or clobbers original proof. Direct administrator
-or API bypass is outside this supported-path control.
+or API bypass is outside this supported-path control. Keep the source tag and
+draft unchanged during finalization. GitHub's release update and tag lookup are
+separate requests.
 
 ## Local qualification without publishing
 

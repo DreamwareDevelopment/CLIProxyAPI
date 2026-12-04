@@ -349,8 +349,8 @@
       "edits": [
         {
           "path": "scripts/native_release.py",
-          "before": "require(validate_draft(final, binding) == record and producer(args.run, args.attempt) == binding and\n            all(one_asset(final, asset[\"name\"]) == asset for asset in saved_assets), \"native custody or producer raced\")",
-          "after": "require(True, 'native custody or producer raced')"
+          "before": "require(assets == verified,",
+          "after": "require(True,"
         }
       ],
       "tests": [
@@ -401,8 +401,8 @@
       "edits": [
         {
           "path": "scripts/native_release.py",
-          "before": "write_text(\"\".join(f\"{digest(path)}  {path.name}\\n\" for path in archives))",
-          "after": "write_text(\"\")"
+          "before": "checksum_path.write_bytes(checksums)",
+          "after": "checksum_path.write_bytes(b'')"
         }
       ],
       "tests": [
@@ -414,7 +414,7 @@
       "edits": [
         {
           "path": "scripts/native_release.py",
-          "before": "api(f\"repos/{REPO}/commits/{record['tag']}\")[\"sha\"] == binding[\"source_sha\"]",
+          "before": "target[\"type\"] == \"commit\" and target[\"sha\"] == source",
           "after": "True"
         }
       ],
@@ -433,6 +433,175 @@
       ],
       "tests": [
         "scripts.test_native_release.NativeReleaseTest.test_artifact_endpoint_accepts_json"
+      ]
+    },
+    {
+      "id": "exact_release_tag_ref",
+      "edits": [
+        {
+          "path": "scripts/native_release.py",
+          "before": "ref[\"ref\"] == f\"refs/tags/{tag}\"",
+          "after": "True"
+        }
+      ],
+      "tests": [
+        "scripts.test_native_release.NativeReleaseTest.test_same_named_branch_is_not_a_release_tag"
+      ]
+    },
+    {
+      "id": "peel_nested_release_tags",
+      "edits": [
+        {
+          "path": "scripts/native_release.py",
+          "before": "while target[\"type\"] == \"tag\":",
+          "after": "if target[\"type\"] == \"tag\":"
+        }
+      ],
+      "tests": [
+        "scripts.test_native_release.NativeReleaseTest.test_nested_annotated_release_tag"
+      ]
+    },
+    {
+      "id": "post_upload_tag_check",
+      "edits": [
+        {
+          "path": "scripts/native_release.py",
+          "before": "verify_tag(tag, binding[\"source_sha\"])\n    run([\"gh\", \"api\", \"--method\", \"PATCH\"",
+          "after": "run([\"gh\", \"api\", \"--method\", \"PATCH\""
+        }
+      ],
+      "tests": [
+        "scripts.test_native_release.NativeReleaseTest.test_tag_move_during_checksum_upload_blocks_patch"
+      ]
+    },
+    {
+      "id": "reuse_verified_checksum",
+      "edits": [
+        {
+          "path": "scripts/native_release.py",
+          "before": "if existing is None:",
+          "after": "if True:"
+        }
+      ],
+      "tests": [
+        "scripts.test_native_release.NativeReleaseTest.test_retry_reuses_verified_checksum_after_failed_patch"
+      ]
+    },
+    {
+      "id": "reject_checksum_without_verified_size",
+      "edits": [
+        {
+          "path": "scripts/native_release.py",
+          "before": "asset[\"size\"] == len(checksums) and asset.get(\"digest\")",
+          "after": "asset.get(\"digest\")"
+        }
+      ],
+      "tests": [
+        "scripts.test_native_release.NativeReleaseTest.test_mismatched_checksum_is_not_reused"
+      ]
+    },
+    {
+      "id": "reject_checksum_without_verified_digest",
+      "edits": [
+        {
+          "path": "scripts/native_release.py",
+          "before": " and asset.get(\"digest\") == \"sha256:\" + hashlib.sha256(checksums).hexdigest()",
+          "after": ""
+        }
+      ],
+      "tests": [
+        "scripts.test_native_release.NativeReleaseTest.test_mismatched_checksum_is_not_reused"
+      ]
+    },
+    {
+      "id": "reject_unapproved_final_asset",
+      "edits": [
+        {
+          "path": "scripts/native_release.py",
+          "before": "require(assets == verified,",
+          "after": "require(True,"
+        }
+      ],
+      "tests": [
+        "scripts.test_native_release.NativeReleaseTest.test_unapproved_or_duplicate_final_asset_blocks_patch"
+      ]
+    },
+    {
+      "id": "reject_duplicate_final_asset",
+      "edits": [
+        {
+          "path": "scripts/native_release.py",
+          "before": "require(len(assets) == len(draft[\"assets\"]),",
+          "after": "require(True,"
+        }
+      ],
+      "tests": [
+        "scripts.test_native_release.NativeReleaseTest.test_unapproved_or_duplicate_final_asset_blocks_patch"
+      ]
+    },
+    {
+      "id": "require_uploaded_checksum_at_publish",
+      "edits": [
+        {
+          "path": "scripts/native_release.py",
+          "before": "checksum is not None and (existing is None or checksum == existing)",
+          "after": "existing is None or checksum == existing"
+        }
+      ],
+      "tests": [
+        "scripts.test_native_release.NativeReleaseTest.test_missing_uploaded_checksum_blocks_patch"
+      ]
+    },
+    {
+      "id": "rehash_retained_assets_before_publish",
+      "edits": [
+        {
+          "path": "scripts/native_release.py",
+          "before": " and \"sha256:\" + digest(path) == asset.get(\"digest\")",
+          "after": ""
+        }
+      ],
+      "tests": [
+        "scripts.test_native_release.NativeReleaseTest.test_retained_bytes_checked_after_upload"
+      ]
+    },
+    {
+      "id": "ignore_release_asset_download_count",
+      "edits": [
+        {
+          "path": "scripts/native_release.py",
+          "before": "asset.get(\"uploader\", {}).get(\"id\"))",
+          "after": "asset.get(\"uploader\", {}).get(\"id\"), asset.get(\"download_count\"))"
+        }
+      ],
+      "tests": [
+        "scripts.test_native_release.NativeReleaseTest.test_download_count_changes_do_not_invalidate_custody"
+      ]
+    },
+    {
+      "id": "download_each_native_asset_once",
+      "edits": [
+        {
+          "path": "scripts/native_release.py",
+          "before": "download_asset(asset, args.output / asset[\"name\"])",
+          "after": "download_asset(asset, args.output / asset[\"name\"])\n            download_asset(asset, args.output / asset[\"name\"])"
+        }
+      ],
+      "tests": [
+        "scripts.test_native_release.NativeReleaseTest.test_complete_checksum_inventory"
+      ]
+    },
+    {
+      "id": "canonical_finalize_lock_id",
+      "edits": [
+        {
+          "path": "scripts/native_release.py",
+          "before": "type=parse_draft_id, required=True",
+          "after": "type=int, required=True"
+        }
+      ],
+      "tests": [
+        "scripts.test_native_release.NativeReleaseTest.test_finalize_refuses_alias_for_same_draft_lock"
       ]
     }
   ]
